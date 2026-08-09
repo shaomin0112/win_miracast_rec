@@ -8,8 +8,8 @@
 
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Media.Miracast.h>
+#include <winrt/Windows.Media.Core.h>          // 须在 Playback 之前：AudioTrack 类型供 MediaPlaybackItem 使用
 #include <winrt/Windows.Media.Playback.h>
-#include <winrt/Windows.Media.Core.h>
 #include <winrt/Windows.UI.Composition.h>
 
 namespace wm = winrt::Windows::Media::Miracast;

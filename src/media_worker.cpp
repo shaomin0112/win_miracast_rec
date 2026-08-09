@@ -162,10 +162,17 @@ void MediaWorker::OnMediaSourceCreated(
     try {
         auto mediaSource = args.MediaSource();
 
+        // 用 MediaPlaybackItem 包裹，便于后续按需操作音视频轨道（如禁用音频降延迟）。
+        // 注：AudioTracks() 迭代在本 SDK 的 cppwinrt 头文件下存在模板编译问题，暂不启用。
+        winrt::Windows::Media::Playback::MediaPlaybackItem playbackItem(mediaSource);
+
         m_player = MediaPlayer();
         m_player.AutoPlay(true);
         // 实时播放：禁用 MediaPlayer 的预缓冲，显著降低 Miracast 延迟（否则会“卡”）
         m_player.RealTimePlayback(true);
+        // 【延迟优化】用实时音效音频类别，减小音频输出缓冲，降低音视频同步对视频的拖慢。
+        // 实测：默认 240ms / GameEffects 200ms / +Communications 端点 260ms（更差，已移除）。
+        m_player.AudioCategory(wmp::MediaPlayerAudioCategory::GameEffects);
 
         // 流建立后（MediaOpened）再建议视频设置：用异步接口（同步版会 E_FAIL），
         // 建议 1080p@20Mbps：4K 低码率反而更糊，1080p 高码率更清晰。
@@ -176,17 +183,40 @@ void MediaWorker::OnMediaSourceCreated(
             [uiMain, connection, compositor = m_compositor](wmp::MediaPlayer const& player,
                                  winrt::Windows::Foundation::IInspectable const&) {
                 auto sess = player.PlaybackSession();
-                fmt::print("[MediaOpened] thread={}, {}x{}\n",
-                           GetCurrentThreadId(), sess.NaturalVideoWidth(), sess.NaturalVideoHeight());
-
-                // 避免视频被放大模糊：窗口比视频大时收缩窗口
                 int vw = sess.NaturalVideoWidth();
                 int vh = sess.NaturalVideoHeight();
+                fmt::print("[MediaOpened] thread={}, {}x{}\n", GetCurrentThreadId(), vw, vh);
+
+                // 先挂视频：GetSurface 默认 640x480，不 SetSurfaceSize 会放大模糊。
+                // 放在最前面执行，确保即使后续诊断/设置失败，画面也能正常显示。
+                try {
+                    player.SetSurfaceSize({(float)vw, (float)vh});
+                    auto mpSurface = player.GetSurface(compositor);
+                    auto compSurface = mpSurface.CompositionSurface();
+                    fmt::print("[MediaOpened] GetSurface OK, surface={}, size={}x{}\n",
+                               compSurface ? "valid" : "null", vw, vh);
+                    QMetaObject::invokeMethod(uiMain, [uiMain, surface = compSurface]() {
+                        if (uiMain) {
+                            uiMain->setVideoSurface(surface);
+                        }
+                    }, Qt::QueuedConnection);
+                } catch (const winrt::hresult_error& e) {
+                    fmt::print("[MediaOpened] GetSurface failed: {}\n", winrt::to_string(e.message()));
+                }
+
+                // 避免视频被放大模糊：窗口比视频大时收缩窗口
                 QMetaObject::invokeMethod(uiMain, [uiMain, vw, vh]() {
                     if (uiMain) {
                         uiMain->fitVideo(vw, vh);
                     }
                 }, Qt::QueuedConnection);
+
+                // 缓冲诊断（仅日志，异常不影响画面）
+                try {
+                    fmt::print("[MediaOpened] buffering: {:.0f}%\n", sess.BufferingProgress() * 100.0);
+                } catch (const winrt::hresult_error&) {
+                    fmt::print("[MediaOpened] buffering: n/a\n");
+                }
 
                 try {
                     auto streamControl = connection.StreamControl();
@@ -211,23 +241,6 @@ void MediaWorker::OnMediaSourceCreated(
                     fmt::print("[MediaOpened] stream control failed: {} (0x{:x})\n",
                                winrt::to_string(e.message()), static_cast<unsigned>(e.code().value));
                 }
-
-                // 关键：GetSurface 默认生成 640x480 的 surface，不先 SetSurfaceSize 会放大模糊。
-                // 视频已加载（MediaOpened），按视频原生分辨率设置 surface 尺寸再创建。
-                try {
-                    player.SetSurfaceSize({(float)vw, (float)vh});
-                    auto mpSurface = player.GetSurface(compositor);
-                    auto compSurface = mpSurface.CompositionSurface();
-                    fmt::print("[MediaOpened] GetSurface OK, surface={}, size={}x{}\n",
-                               compSurface ? "valid" : "null", vw, vh);
-                    QMetaObject::invokeMethod(uiMain, [uiMain, surface = compSurface]() {
-                        if (uiMain) {
-                            uiMain->setVideoSurface(surface);
-                        }
-                    }, Qt::QueuedConnection);
-                } catch (const winrt::hresult_error& e) {
-                    fmt::print("[MediaOpened] GetSurface failed: {}\n", winrt::to_string(e.message()));
-                }
             });
 
         m_player.MediaFailed(
@@ -236,7 +249,7 @@ void MediaWorker::OnMediaSourceCreated(
                 fmt::print("[MediaFailed] {}\n", winrt::to_string(e.ErrorMessage()));
             });
 
-        m_player.Source(mediaSource);
+        m_player.Source(playbackItem);
         m_player.Play();
         fmt::print("[OnMediaSourceCreated] Play called\n");
     } catch (const winrt::hresult_error& e) {
