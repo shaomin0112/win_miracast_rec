@@ -82,6 +82,10 @@ void MediaWorker::ThreadMain(MediaWorker* self) {
 
         self->m_session = self->m_receiver.CreateSession(nullptr);
 
+        // 多源：最多 4 个 Source 同时投屏；满员时新源接管最旧的连接
+        self->m_session.MaxSimultaneousConnections(4);
+        self->m_session.AllowConnectionTakeover(true);
+
         self->m_connectionCreatedRevoker = self->m_session.ConnectionCreated(
             winrt::auto_revoke, { self, &MediaWorker::OnConnectionCreated });
         self->m_mediaSourceCreatedRevoker = self->m_session.MediaSourceCreated(
@@ -122,15 +126,17 @@ void MediaWorker::ShutdownMedia() {
     m_mediaSourceCreatedRevoker.revoke();
     m_disconnectedRevoker.revoke();
 
-    if (m_player) {
+    // 拆除所有源的播放器
+    for (auto& [id, player] : m_players) {
         try {
-            m_player.Source(nullptr);
-            m_player.Close();
+            player.Source(nullptr);
+            player.Close();
         } catch (const winrt::hresult_error& e) {
-            fmt::print("[ShutdownMedia] player error: {}\n", winrt::to_string(e.message()));
+            fmt::print("[ShutdownMedia] player {} error: {}\n", id, winrt::to_string(e.message()));
         }
-        m_player = nullptr;
     }
+    m_players.clear();
+    m_connections.clear();
 
     if (m_session) {
         try {
@@ -140,16 +146,26 @@ void MediaWorker::ShutdownMedia() {
         }
         m_session = nullptr;
     }
-    m_connection = nullptr;
+}
+
+int MediaWorker::findSlotId(wm::MiracastReceiverConnection const& conn) const {
+    for (auto const& [id, c] : m_connections) {
+        if (c == conn) {
+            return id;
+        }
+    }
+    return -1;
 }
 
 void MediaWorker::OnConnectionCreated(
     MiracastReceiverSession const& /*session*/,
     MiracastReceiverConnectionCreatedEventArgs const& args) {
-    m_connection = args.Connection();
-    auto transmitter = m_connection.Transmitter();
-    fmt::print("[OnConnectionCreated] thread={}, from: {} ({})\n",
-               GetCurrentThreadId(),
+    auto conn = args.Connection();
+    int id = m_nextSlotId++;
+    m_connections.emplace(id, conn);  // MiracastReceiverConnection 无默认构造，须 emplace
+    auto transmitter = conn.Transmitter();
+    fmt::print("[OnConnectionCreated] slot={}, thread={}, from: {} ({})\n",
+               id, GetCurrentThreadId(),
                winrt::to_string(transmitter.Name()),
                winrt::to_string(transmitter.MacAddress()));
 }
@@ -157,67 +173,59 @@ void MediaWorker::OnConnectionCreated(
 void MediaWorker::OnMediaSourceCreated(
     MiracastReceiverSession const& /*session*/,
     MiracastReceiverMediaSourceCreatedEventArgs const& args) {
-    fmt::print("[OnMediaSourceCreated] thread={}\n", GetCurrentThreadId());
+    int id = findSlotId(args.Connection());
+    fmt::print("[OnMediaSourceCreated] slot={}, thread={}\n", id, GetCurrentThreadId());
+    if (id < 0) {
+        return;
+    }
 
     try {
         auto mediaSource = args.MediaSource();
-
-        // 用 MediaPlaybackItem 包裹，便于后续按需操作音视频轨道（如禁用音频降延迟）。
-        // 注：AudioTracks() 迭代在本 SDK 的 cppwinrt 头文件下存在模板编译问题，暂不启用。
-        winrt::Windows::Media::Playback::MediaPlaybackItem playbackItem(mediaSource);
-
-        m_player = MediaPlayer();
-        m_player.AutoPlay(true);
-        // 实时播放：禁用 MediaPlayer 的预缓冲，显著降低 Miracast 延迟（否则会“卡”）
-        m_player.RealTimePlayback(true);
-        // 【延迟优化】用实时音效音频类别，减小音频输出缓冲，降低音视频同步对视频的拖慢。
-        // 实测：默认 240ms / GameEffects 200ms / +Communications 端点 260ms（更差，已移除）。
-        m_player.AudioCategory(wmp::MediaPlayerAudioCategory::GameEffects);
-
-        // 流建立后（MediaOpened）再建议视频设置：用异步接口（同步版会 E_FAIL），
-        // 建议 1080p@20Mbps：4K 低码率反而更糊，1080p 高码率更清晰。
-        // getOp/suggestOp 在 Completed 回调里按值捕获自身以保持存活。
         auto connection = args.Connection();
         MainWindow* uiMain = m_ui;
-        m_player.MediaOpened(
-            [uiMain, connection, compositor = m_compositor](wmp::MediaPlayer const& player,
-                                 winrt::Windows::Foundation::IInspectable const&) {
-                auto sess = player.PlaybackSession();
+
+        // 用 MediaPlaybackItem 包裹，便于后续按需操作音视频轨道（如禁用音频降延迟）。
+        winrt::Windows::Media::Playback::MediaPlaybackItem playbackItem(mediaSource);
+
+        auto& player = m_players[id];
+        player = MediaPlayer();
+        player.AutoPlay(true);
+        // 实时播放：禁用 MediaPlayer 的预缓冲，显著降低 Miracast 延迟（否则会“卡”）
+        player.RealTimePlayback(true);
+        // 【延迟优化】用实时音效音频类别，减小音频输出缓冲，降低音视频同步对视频的拖慢。
+        player.AudioCategory(wmp::MediaPlayerAudioCategory::GameEffects);
+
+        player.MediaOpened(
+            [uiMain, id, connection, compositor = m_compositor](wmp::MediaPlayer const& p,
+                 winrt::Windows::Foundation::IInspectable const&) {
+                auto sess = p.PlaybackSession();
                 int vw = sess.NaturalVideoWidth();
                 int vh = sess.NaturalVideoHeight();
-                fmt::print("[MediaOpened] thread={}, {}x{}\n", GetCurrentThreadId(), vw, vh);
+                fmt::print("[MediaOpened] slot={}, thread={}, {}x{}\n", id, GetCurrentThreadId(), vw, vh);
 
                 // 先挂视频：GetSurface 默认 640x480，不 SetSurfaceSize 会放大模糊。
-                // 放在最前面执行，确保即使后续诊断/设置失败，画面也能正常显示。
                 try {
-                    player.SetSurfaceSize({(float)vw, (float)vh});
-                    auto mpSurface = player.GetSurface(compositor);
+                    p.SetSurfaceSize({(float)vw, (float)vh});
+                    auto mpSurface = p.GetSurface(compositor);
                     auto compSurface = mpSurface.CompositionSurface();
-                    fmt::print("[MediaOpened] GetSurface OK, surface={}, size={}x{}\n",
-                               compSurface ? "valid" : "null", vw, vh);
-                    QMetaObject::invokeMethod(uiMain, [uiMain, surface = compSurface]() {
+                    fmt::print("[MediaOpened] slot={}, GetSurface OK, size={}x{}\n", id, vw, vh);
+                    QMetaObject::invokeMethod(uiMain, [uiMain, id, surface = compSurface]() {
                         if (uiMain) {
-                            uiMain->setVideoSurface(surface);
+                            uiMain->setVideoSurface(id, surface);
                         }
                     }, Qt::QueuedConnection);
                 } catch (const winrt::hresult_error& e) {
-                    fmt::print("[MediaOpened] GetSurface failed: {}\n", winrt::to_string(e.message()));
+                    fmt::print("[MediaOpened] slot={} GetSurface failed: {}\n", id, winrt::to_string(e.message()));
                 }
-
-                // 避免视频被放大模糊：窗口比视频大时收缩窗口
-                QMetaObject::invokeMethod(uiMain, [uiMain, vw, vh]() {
-                    if (uiMain) {
-                        uiMain->fitVideo(vw, vh);
-                    }
-                }, Qt::QueuedConnection);
 
                 // 缓冲诊断（仅日志，异常不影响画面）
                 try {
-                    fmt::print("[MediaOpened] buffering: {:.0f}%\n", sess.BufferingProgress() * 100.0);
+                    fmt::print("[MediaOpened] slot={} buffering: {:.0f}%\n", id, sess.BufferingProgress() * 100.0);
                 } catch (const winrt::hresult_error&) {
-                    fmt::print("[MediaOpened] buffering: n/a\n");
+                    fmt::print("[MediaOpened] slot={} buffering: n/a\n", id);
                 }
 
+                // 码率建议（异步）
                 try {
                     auto streamControl = connection.StreamControl();
                     auto getOp = streamControl.GetVideoStreamSettingsAsync();
@@ -243,42 +251,45 @@ void MediaWorker::OnMediaSourceCreated(
                 }
             });
 
-        m_player.MediaFailed(
-            [](wmp::MediaPlayer const&,
-               wmp::MediaPlayerFailedEventArgs const& e) {
-                fmt::print("[MediaFailed] {}\n", winrt::to_string(e.ErrorMessage()));
+        player.MediaFailed(
+            [id](wmp::MediaPlayer const&, wmp::MediaPlayerFailedEventArgs const& e) {
+                fmt::print("[MediaFailed] slot={}: {}\n", id, winrt::to_string(e.ErrorMessage()));
             });
 
-        m_player.Source(playbackItem);
-        m_player.Play();
-        fmt::print("[OnMediaSourceCreated] Play called\n");
+        player.Source(playbackItem);
+        player.Play();
+        fmt::print("[OnMediaSourceCreated] slot={} Play called\n", id);
     } catch (const winrt::hresult_error& e) {
-        fmt::print("[OnMediaSourceCreated] error: {}\n", winrt::to_string(e.message()));
+        fmt::print("[OnMediaSourceCreated] slot={} error: {}\n", id, winrt::to_string(e.message()));
     }
 }
 
 void MediaWorker::OnDisconnected(
     MiracastReceiverSession const& /*session*/,
-    MiracastReceiverDisconnectedEventArgs const& /*args*/) {
-    fmt::print("[OnDisconnected] thread={}\n", GetCurrentThreadId());
+    MiracastReceiverDisconnectedEventArgs const& args) {
+    int id = findSlotId(args.Connection());
+    fmt::print("[OnDisconnected] slot={}, thread={}\n", id, GetCurrentThreadId());
 
-    // 在本线程同步拆除播放器（泵仍在跑，安全），UI 线程只负责清空视觉
-    if (m_player) {
-        try {
-            m_player.Source(nullptr);
-            m_player.Close();
-        } catch (const winrt::hresult_error& e) {
-            fmt::print("[OnDisconnected] player error: {}\n", winrt::to_string(e.message()));
+    // 在本线程同步拆除该 slot 的播放器（泵仍在跑，安全）
+    if (id >= 0) {
+        auto it = m_players.find(id);
+        if (it != m_players.end()) {
+            try {
+                it->second.Source(nullptr);
+                it->second.Close();
+            } catch (const winrt::hresult_error& e) {
+                fmt::print("[OnDisconnected] slot={} player error: {}\n", id, winrt::to_string(e.message()));
+            }
+            m_players.erase(it);
         }
-        m_player = nullptr;
+        m_connections.erase(id);
     }
-    m_connection = nullptr;
 
     MainWindow* ui = m_ui;
     QMetaObject::invokeMethod(ui,
-        [ui]() {
+        [ui, id]() {
             if (ui) {
-                ui->clearVideo();
+                ui->removeVideoSlot(id);
             }
         },
         Qt::QueuedConnection);

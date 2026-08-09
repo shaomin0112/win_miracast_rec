@@ -4,6 +4,7 @@
 #include <DispatcherQueue.h>
 
 #include <atomic>
+#include <map>
 #include <thread>
 
 #include <winrt/Windows.Foundation.h>
@@ -35,6 +36,7 @@ public:
 private:
     static void ThreadMain(MediaWorker* self);
     void ShutdownMedia();
+    int findSlotId(wm::MiracastReceiverConnection const& conn) const;
 
     void OnConnectionCreated(
         wm::MiracastReceiverSession const& session,
@@ -57,8 +59,11 @@ private:
 
     wm::MiracastReceiver m_receiver{nullptr};
     wm::MiracastReceiverSession m_session{nullptr};
-    wmp::MediaPlayer m_player{nullptr};
-    wm::MiracastReceiverConnection m_connection{nullptr};
+
+    // 多源：每个连接一个 slot，各自持有 connection 与 MediaPlayer
+    std::map<int, wm::MiracastReceiverConnection> m_connections;
+    std::map<int, wmp::MediaPlayer> m_players;
+    int m_nextSlotId{0};
 
     wm::MiracastReceiverSession::ConnectionCreated_revoker m_connectionCreatedRevoker;
     wm::MiracastReceiverSession::MediaSourceCreated_revoker m_mediaSourceCreatedRevoker;

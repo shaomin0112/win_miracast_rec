@@ -2,9 +2,10 @@
 #include "media_worker.h"
 
 #include <QCloseEvent>
+#include <QGridLayout>
+#include <QLayoutItem>
 #include <QPalette>
 #include <QShowEvent>
-#include <QVBoxLayout>
 
 #include <fmt/format.h>
 
@@ -13,16 +14,9 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     resize(1280, 720);
 
     auto* central = new QWidget(this);
-    m_videoSurface = new QWidget(central);
-    m_videoSurface->setAttribute(Qt::WA_NativeWindow);
-    m_videoSurface->setAutoFillBackground(true);
-    QPalette pal = m_videoSurface->palette();
-    pal.setColor(QPalette::Window, Qt::black);
-    m_videoSurface->setPalette(pal);
-
-    auto* layout = new QVBoxLayout(central);
-    layout->setContentsMargins(0, 0, 0, 0);
-    layout->addWidget(m_videoSurface);
+    m_grid = new QGridLayout(central);
+    m_grid->setContentsMargins(0, 0, 0, 0);
+    m_grid->setSpacing(2);
     setCentralWidget(central);
 
     m_mediaWorker = std::make_unique<MediaWorker>();
@@ -64,26 +58,8 @@ bool MainWindow::InitComposition() {
         return false;
     }
 
-    auto interop = m_compositor.as<ABI::Windows::UI::Composition::Desktop::ICompositorDesktopInterop>();
-    wucd::DesktopWindowTarget target{nullptr};
-    hr = interop->CreateDesktopWindowTarget(
-        reinterpret_cast<HWND>(m_videoSurface->winId()), FALSE,
-        reinterpret_cast<ABI::Windows::UI::Composition::Desktop::IDesktopWindowTarget**>(
-            winrt::put_abi(target)));
-    if (FAILED(hr)) {
-        fmt::print("[InitComposition] CreateDesktopWindowTarget failed: 0x{:x}\n", static_cast<unsigned>(hr));
-        return false;
-    }
-    fmt::print("[InitComposition] DesktopWindowTarget OK\n");
-
-    m_target = target;
-
-    m_rootVisual = m_compositor.CreateContainerVisual();
-    m_rootVisual.RelativeSizeAdjustment({1.0f, 1.0f});
-    m_target.Root(m_rootVisual);
-
     m_compositionInitialized = true;
-    fmt::print("[InitComposition] OK\n");
+    fmt::print("[InitComposition] OK (per-slot targets created on connect)\n");
     return true;
 }
 
@@ -106,11 +82,50 @@ void MainWindow::stopReceiver() {
     m_mediaWorker->Stop();
 }
 
-void MainWindow::setVideoSurface(wuc::ICompositionSurface const& surface) {
-    fmt::print("[setVideoSurface] thread={}\n", GetCurrentThreadId());
-    if (!m_compositor || !m_rootVisual) {
+MainWindow::VideoSlot& MainWindow::ensureSlot(int slotId) {
+    auto it = m_slots.find(slotId);
+    if (it != m_slots.end()) {
+        return it->second;
+    }
+
+    VideoSlot slot;
+    // 父对象必须是网格所在的 central widget，避免 Qt 重贴父时重建原生 HWND（会失效 target）
+    slot.widget = new QWidget(centralWidget());
+    slot.widget->setAttribute(Qt::WA_NativeWindow);
+    slot.widget->setAutoFillBackground(true);
+    QPalette pal = slot.widget->palette();
+    pal.setColor(QPalette::Window, Qt::black);
+    slot.widget->setPalette(pal);
+
+    // 在该控件的原生 HWND 上创建 DesktopWindowTarget
+    auto interop = m_compositor.as<ABI::Windows::UI::Composition::Desktop::ICompositorDesktopInterop>();
+    wucd::DesktopWindowTarget target{nullptr};
+    HRESULT hr = interop->CreateDesktopWindowTarget(
+        reinterpret_cast<HWND>(slot.widget->winId()), FALSE,
+        reinterpret_cast<ABI::Windows::UI::Composition::Desktop::IDesktopWindowTarget**>(
+            winrt::put_abi(target)));
+    if (FAILED(hr)) {
+        fmt::print("[MainWindow] slot {} CreateDesktopWindowTarget failed: 0x{:x}\n",
+                   slotId, static_cast<unsigned>(hr));
+    }
+    slot.target = target;
+
+    slot.root = m_compositor.CreateContainerVisual();
+    slot.root.RelativeSizeAdjustment({1.0f, 1.0f});
+    slot.target.Root(slot.root);
+
+    m_slots.emplace(slotId, std::move(slot));
+    relayoutSlots();
+    fmt::print("[MainWindow] created video slot {}, active={}\n", slotId, m_slots.size());
+    return m_slots[slotId];
+}
+
+void MainWindow::setVideoSurface(int slotId, wuc::ICompositionSurface const& surface) {
+    fmt::print("[setVideoSurface] slot={}, thread={}\n", slotId, GetCurrentThreadId());
+    if (!m_compositor) {
         return;
     }
+    VideoSlot& slot = ensureSlot(slotId);
 
     auto brush = m_compositor.CreateSurfaceBrush(surface);
     brush.Stretch(wuc::CompositionStretch::Uniform);
@@ -119,43 +134,59 @@ void MainWindow::setVideoSurface(wuc::ICompositionSurface const& surface) {
     visual.Brush(brush);
     visual.RelativeSizeAdjustment({1.0f, 1.0f});
 
-    m_rootVisual.Children().RemoveAll();
-    m_rootVisual.Children().InsertAtTop(visual);
-    m_videoVisual = visual;
-    fmt::print("[setVideoSurface] visual inserted\n");
+    slot.root.Children().RemoveAll();
+    slot.root.Children().InsertAtTop(visual);
+    slot.videoVisual = visual;
+    fmt::print("[setVideoSurface] slot={} visual inserted\n", slotId);
 }
 
-void MainWindow::fitVideo(int videoWidth, int videoHeight) {
-    const qreal dpr = devicePixelRatioF();
-    const int physW = qRound(width() * dpr);
-    const int physH = qRound(height() * dpr);
-    fmt::print("[fitVideo] window(logical)={}x{}, physical={}x{}, dpr={:.2f}, video={}x{}\n",
-               width(), height(), physW, physH, dpr, videoWidth, videoHeight);
-    if (videoWidth <= 0 || videoHeight <= 0 || isMaximized()) {
+void MainWindow::removeVideoSlot(int slotId) {
+    fmt::print("[removeVideoSlot] slot={}, thread={}\n", slotId, GetCurrentThreadId());
+    auto it = m_slots.find(slotId);
+    if (it == m_slots.end()) {
         return;
     }
-
-    // 视频被放大才会模糊：物理窗口比视频大时，把物理窗口缩到不超过视频原生尺寸。
-    // 高 DPI 下逻辑窗口小但物理像素多，必须按物理尺寸比较。
-    if (physW > videoWidth || physH > videoHeight) {
-        QSize targetPhys(videoWidth, videoHeight);
-        targetPhys.scale(QSize(physW, physH), Qt::KeepAspectRatio);  // 不超过当前物理尺寸
-        QSize targetLog(qRound(targetPhys.width() / dpr), qRound(targetPhys.height() / dpr));
-        if (targetLog != size()) {
-            resize(targetLog);
-            fmt::print("[fitVideo] resized to {}x{} (logical), physical {}x{}\n",
-                       targetLog.width(), targetLog.height(),
-                       qRound(targetLog.width() * dpr), qRound(targetLog.height() * dpr));
-        }
+    if (it->second.widget) {
+        it->second.widget->hide();       // 先隐藏，避免 deleteLater 前旧画面残留
+        it->second.widget->deleteLater();
     }
+    m_slots.erase(it);  // VideoSlot 析构释放 target/root/visual
+    relayoutSlots();
+    fmt::print("[removeVideoSlot] slot={} removed, active={}\n", slotId, m_slots.size());
 }
 
-void MainWindow::clearVideo() {
-    fmt::print("[clearVideo] thread={}\n", GetCurrentThreadId());
-    if (m_rootVisual) {
-        m_rootVisual.Children().RemoveAll();
+void MainWindow::relayoutSlots() {
+    // 清空网格（只删布局项，控件由 m_slots 管理）
+    while (QLayoutItem* item = m_grid->takeAt(0)) {
+        delete item;
     }
-    m_videoVisual = nullptr;
+
+    // 重置所有行列伸缩：否则从多列/多行变单列/单行时，旧的伸缩仍占空间
+    // （例如 2 分屏变 1 个时，列 1 的 stretch=1 残留会让剩下的只占左半边）
+    for (int r = 0; r < 8; ++r) {
+        m_grid->setRowStretch(r, 0);
+    }
+    for (int c = 0; c < 8; ++c) {
+        m_grid->setColumnStretch(c, 0);
+    }
+
+    const int n = static_cast<int>(m_slots.size());
+    const int cols = (n == 4) ? 2 : n;             // 1→1x1，2→1x2，3→1x3，4→2x2
+    const int rows = (n == 0) ? 1 : (n + cols - 1) / cols;
+    int row = 0, col = 0;
+    for (auto& [id, slot] : m_slots) {
+        m_grid->addWidget(slot.widget, row, col);
+        if (++col >= cols) {
+            col = 0;
+            ++row;
+        }
+    }
+    for (int r = 0; r < rows; ++r) {
+        m_grid->setRowStretch(r, 1);
+    }
+    for (int c = 0; c < cols; ++c) {
+        m_grid->setColumnStretch(c, 1);
+    }
 }
 
 void MainWindow::requestShutdown() {
